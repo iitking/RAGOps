@@ -149,3 +149,56 @@ class GuardrailsEngine:
             flags=flags,
         )
 
+    def validate_output(self, text: str) -> GuardrailResult:
+        """Sanitize generated output for leaked PII and unsafe content."""
+        with self._lock:
+            self._total_output_checks += 1
+
+        if not self.enabled:
+            return GuardrailResult(allowed=True, sanitized_text=text)
+
+        for pattern in UNSAFE_OUTPUT_PATTERNS:
+            if pattern.search(text):
+                with self._lock:
+                    self._blocked_requests += 1
+                return GuardrailResult(
+                    allowed=False,
+                    sanitized_text="I cannot fulfill this request as it violates safety guardrails.",
+                    blocked_reason="Unsafe content detected in generated output.",
+                    flags=["unsafe_output_blocked"],
+                )
+
+        sanitized, redaction_count, flags = self._redact(text)
+        if redaction_count > 0:
+            with self._lock:
+                self._pii_redactions += redaction_count
+
+        return GuardrailResult(
+            allowed=True,
+            sanitized_text=sanitized,
+            pii_redactions=redaction_count,
+            flags=flags,
+        )
+
+    def get_stats(self) -> Dict[str, int]:
+        """Return guardrail enforcement statistics."""
+        with self._lock:
+            return {
+                "enabled": int(self.enabled),
+                "total_input_checks": self._total_input_checks,
+                "total_output_checks": self._total_output_checks,
+                "blocked_requests": self._blocked_requests,
+                "injection_blocks": self._injection_blocks,
+                "pii_redactions": self._pii_redactions,
+            }
+
+
+_guardrails_singleton: Optional[GuardrailsEngine] = None
+
+
+def get_guardrails_engine() -> GuardrailsEngine:
+    """Return a singleton GuardrailsEngine instance."""
+    global _guardrails_singleton
+    if _guardrails_singleton is None:
+        _guardrails_singleton = GuardrailsEngine()
+    return _guardrails_singleton
