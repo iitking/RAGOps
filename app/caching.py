@@ -92,3 +92,29 @@ class QueryCache:
             self._store.clear()
             return count
 
+    def get_stats(self) -> Dict[str, Any]:
+        """Return cache operational statistics."""
+        with self._lock:
+            total = self._hits + self._misses
+            hit_rate = round(self._hits / total, 4) if total > 0 else 0.0
+            return {
+                "enabled": self.enabled,
+                "size": len(self._store),
+                "max_size": self.max_size,
+                "ttl_seconds": self.ttl_seconds,
+                "hits": self._hits,
+                "misses": self._misses,
+                "evictions": self._evictions,
+                "hit_rate": hit_rate,
+            }
+
+
+_cache_singleton: Optional[QueryCache] = None
+
+
+def get_query_cache() -> QueryCache:
+    """Return a singleton QueryCache instance."""
+    global _cache_singleton
+    if _cache_singleton is None:
+        _cache_singleton = QueryCache()
+    return _cache_singleton
