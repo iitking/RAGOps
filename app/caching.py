@@ -45,3 +45,50 @@ class QueryCache:
         raw = f"{normalized_q}::top_k={top_k if top_k is not None else 'default'}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def get(self, question: str, top_k: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Retrieve a cached response dict if present and not expired."""
+        if not self.enabled:
+            return None
+
+        key = self.make_key(question, top_k)
+        now = time.monotonic()
+
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+
+            if now >= entry.expires_at:
+                del self._store[key]
+                self._misses += 1
+                return None
+
+            self._store.move_to_end(key)
+            self._hits += 1
+            return dict(entry.value)
+
+    def set(self, question: str, top_k: Optional[int], value: Dict[str, Any]) -> None:
+        """Store a response dict in the cache with TTL and LRU eviction."""
+        if not self.enabled or self.max_size <= 0 or self.ttl_seconds <= 0:
+            return
+
+        key = self.make_key(question, top_k)
+        expires_at = time.monotonic() + self.ttl_seconds
+
+        with self._lock:
+            if key in self._store:
+                self._store.move_to_end(key)
+            self._store[key] = _CacheEntry(value=dict(value), expires_at=expires_at)
+
+            while len(self._store) > self.max_size:
+                self._store.popitem(last=False)
+                self._evictions += 1
+
+    def clear(self) -> int:
+        """Invalidate all cached entries and return count cleared."""
+        with self._lock:
+            count = len(self._store)
+            self._store.clear()
+            return count
+
