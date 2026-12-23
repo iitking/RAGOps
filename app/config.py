@@ -69,6 +69,22 @@ try:
         langfuse_secret_key: Optional[str] = Field(default=None, alias="LANGFUSE_SECRET_KEY")
         langfuse_host: str = Field(default="https://cloud.langfuse.com", alias="LANGFUSE_HOST")
 
+        # Guardrails
+        enable_guardrails: bool = Field(default=True, alias="ENABLE_GUARDRAILS")
+        block_prompt_injection: bool = Field(default=True, alias="BLOCK_PROMPT_INJECTION")
+        redact_pii: bool = Field(default=True, alias="REDACT_PII")
+        max_query_length: int = Field(default=2000, alias="MAX_QUERY_LENGTH")
+
+        # Caching
+        enable_cache: bool = Field(default=True, alias="ENABLE_CACHE")
+        cache_ttl_seconds: int = Field(default=300, alias="CACHE_TTL_SECONDS")
+        cache_max_size: int = Field(default=512, alias="CACHE_MAX_SIZE")
+
+        # Rate Limiting
+        enable_rate_limiting: bool = Field(default=True, alias="ENABLE_RATE_LIMITING")
+        rate_limit_requests: int = Field(default=60, alias="RATE_LIMIT_REQUESTS")
+        rate_limit_window_seconds: int = Field(default=60, alias="RATE_LIMIT_WINDOW_SECONDS")
+
 except ImportError:
     # Fallback when pydantic_settings is not installed
     class Settings:  # type: ignore[no-redef]
@@ -113,6 +129,19 @@ except ImportError:
             self.langfuse_public_key = os.getenv("LANGFUSE_PUBLIC_KEY", None)
             self.langfuse_secret_key = os.getenv("LANGFUSE_SECRET_KEY", None)
             self.langfuse_host = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+
+            self.enable_guardrails = os.getenv("ENABLE_GUARDRAILS", "true").lower() in ("true", "1", "yes")
+            self.block_prompt_injection = os.getenv("BLOCK_PROMPT_INJECTION", "true").lower() in ("true", "1", "yes")
+            self.redact_pii = os.getenv("REDACT_PII", "true").lower() in ("true", "1", "yes")
+            self.max_query_length = int(os.getenv("MAX_QUERY_LENGTH", "2000"))
+
+            self.enable_cache = os.getenv("ENABLE_CACHE", "true").lower() in ("true", "1", "yes")
+            self.cache_ttl_seconds = int(os.getenv("CACHE_TTL_SECONDS", "300"))
+            self.cache_max_size = int(os.getenv("CACHE_MAX_SIZE", "512"))
+
+            self.enable_rate_limiting = os.getenv("ENABLE_RATE_LIMITING", "true").lower() in ("true", "1", "yes")
+            self.rate_limit_requests = int(os.getenv("RATE_LIMIT_REQUESTS", "60"))
+            self.rate_limit_window_seconds = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
 
 
 @lru_cache(maxsize=1)
