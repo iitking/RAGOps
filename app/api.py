@@ -227,8 +227,13 @@ def clear_cache() -> Dict[str, Any]:
 
 
 @app.post("/ingest", tags=["Ingestion"])
-def ingest_documents(payload: IngestRequest) -> Dict[str, Any]:
-    """Ingest documents or raw text into the vector store."""
+def ingest_documents(
+    payload: IngestRequest,
+    request: Optional[Request] = None,
+    response: Optional[Response] = None,
+) -> Dict[str, Any]:
+    """Ingest documents or raw text into the vector store and invalidate query cache."""
+    _enforce_rate_limit(request, response)
     settings = get_settings()
     retriever, _, _ = get_pipeline()
     chunker = RecursiveTextChunker(chunk_size=settings.chunk_size, chunk_overlap=settings.chunk_overlap)
@@ -255,6 +260,7 @@ def ingest_documents(payload: IngestRequest) -> Dict[str, Any]:
 
     chunks = chunker.chunk_documents(docs)
     count = retriever.index_chunks(chunks)
+    get_query_cache().clear()
 
     return {
         "status": "success",
@@ -265,33 +271,76 @@ def ingest_documents(payload: IngestRequest) -> Dict[str, Any]:
 
 
 @app.post("/query", response_model=QueryResponse, tags=["Retrieval & Generation"])
-def query_rag(payload: QueryRequest) -> QueryResponse:
-    """Run semantic retrieval, generate grounded answer with citations, evaluate faithfulness, and record trace."""
+def query_rag(
+    payload: QueryRequest,
+    request: Optional[Request] = None,
+    response: Optional[Response] = None,
+) -> QueryResponse:
+    """Run rate limiting, input guardrails, cache lookup, RAG pipeline, output guardrails, and tracing."""
     start_total = time.perf_counter()
+    _enforce_rate_limit(request, response)
+
+    guardrails = get_guardrails_engine()
+    cache = get_query_cache()
+
+    # 1. Input Guardrails (prompt injection block + PII redaction)
+    in_guard = guardrails.validate_input(payload.question)
+    if not in_guard.allowed:
+        raise HTTPException(status_code=400, detail=in_guard.blocked_reason or "Blocked by input guardrails.")
+    sanitized_question = in_guard.sanitized_text
+
+    # 2. Cache lookup
+    cached_entry = cache.get(sanitized_question, payload.top_k)
+    if cached_entry is not None:
+        if response is not None and hasattr(response, "headers"):
+            response.headers["X-Cache"] = "HIT"
+        cache_latency = round((time.perf_counter() - start_total) * 1000.0, 2)
+        cached_entry["total_latency_ms"] = cache_latency
+        cached_entry["cached"] = True
+        cached_entry["guardrails"] = {
+            "input_pii_redactions": in_guard.pii_redactions,
+            "output_pii_redactions": cached_entry.get("guardrails", {}).get("output_pii_redactions", 0),
+            "flags": sorted(set(in_guard.flags + cached_entry.get("guardrails", {}).get("flags", []))),
+        }
+        return QueryResponse(**cached_entry)
+
+    if response is not None and hasattr(response, "headers"):
+        response.headers["X-Cache"] = "MISS"
+
     retriever, generator, judge = get_pipeline()
 
-    # 1. Retrieve evidence chunks
-    results, retrieval_latency = retriever.retrieve(payload.question, top_k=payload.top_k)
+    # 3. Retrieve evidence chunks
+    results, retrieval_latency = retriever.retrieve(sanitized_question, top_k=payload.top_k)
 
-    # 2. Generate answer
-    gen_result = generator.generate(payload.question, results)
-    total_latency = (time.perf_counter() - start_total) * 1000.0
+    # 4. Generate answer
+    gen_result = generator.generate(sanitized_question, results)
 
-    # 3. Real-time LLM-as-a-Judge Evaluation of the response
+    # 5. Real-time LLM-as-a-Judge Evaluation of the response
     contexts = [r.text for r in results]
     faithfulness, claim_details = judge.evaluate_faithfulness(gen_result.answer, contexts)
     hallucination_rate = round(max(0.0, 1.0 - faithfulness), 4)
     gate_passed = (faithfulness >= 0.85) and (hallucination_rate <= 0.02)
 
-    # 4. Create and record trace event
+    # 6. Output Guardrails (PII redaction + safety check)
+    out_guard = guardrails.validate_output(gen_result.answer)
+    final_answer = out_guard.sanitized_text
+    total_latency = (time.perf_counter() - start_total) * 1000.0
+
+    guardrail_summary = {
+        "input_pii_redactions": in_guard.pii_redactions,
+        "output_pii_redactions": out_guard.pii_redactions,
+        "flags": sorted(set(in_guard.flags + out_guard.flags)),
+    }
+
+    # 7. Create and record trace event
     citations_data = [c.to_dict() for c in gen_result.citations]
     retrieved_data = [r.to_dict() for r in results]
 
     event = TraceEvent(
         endpoint="/query",
-        query=payload.question,
+        query=sanitized_question,
         retrieved_chunks=retrieved_data,
-        answer=gen_result.answer,
+        answer=final_answer,
         citations=citations_data,
         model=gen_result.model,
         prompt_version=gen_result.prompt_version,
@@ -306,39 +355,49 @@ def query_rag(payload: QueryRequest) -> QueryResponse:
     collector = get_trace_collector()
     collector.record_trace(event)
 
-    return QueryResponse(
-        answer=gen_result.answer,
-        citations=[
-            CitationModel(
-                document_id=c.document_id,
-                chunk_id=c.chunk_id,
-                source=c.source,
-                section=c.section,
-                text_snippet=c.text_snippet,
-            )
-            for c in gen_result.citations
-        ],
-        trace_id=event.trace_id,
-        model=gen_result.model,
-        prompt_version=gen_result.prompt_version,
-        retrieval_latency_ms=round(retrieval_latency, 2),
-        generation_latency_ms=round(gen_result.generation_latency_ms, 2),
-        total_latency_ms=round(total_latency, 2),
-        prompt_tokens=gen_result.prompt_tokens,
-        completion_tokens=gen_result.completion_tokens,
-        total_tokens=gen_result.total_tokens,
-        faithfulness=round(faithfulness, 4),
-        hallucination_rate=hallucination_rate,
-        quality_gate_passed=gate_passed,
-        claims=[
-            {
-                "text": c.get("claim", ""),
-                "supported": c.get("supported", True),
-                "ref": "Supported Context" if c.get("supported", True) else "UNSUPPORTED CLAIM",
-            }
-            for c in claim_details
-        ],
-    )
+    citations_models = [
+        CitationModel(
+            document_id=c.document_id,
+            chunk_id=c.chunk_id,
+            source=c.source,
+            section=c.section,
+            text_snippet=c.text_snippet,
+        )
+        for c in gen_result.citations
+    ]
+    claims_list = [
+        {
+            "text": c.get("claim", ""),
+            "supported": c.get("supported", True),
+            "ref": "Supported Context" if c.get("supported", True) else "UNSUPPORTED CLAIM",
+        }
+        for c in claim_details
+    ]
+
+    response_payload: Dict[str, Any] = {
+        "answer": final_answer,
+        "citations": citations_models,
+        "trace_id": event.trace_id,
+        "model": gen_result.model,
+        "prompt_version": gen_result.prompt_version,
+        "retrieval_latency_ms": round(retrieval_latency, 2),
+        "generation_latency_ms": round(gen_result.generation_latency_ms, 2),
+        "total_latency_ms": round(total_latency, 2),
+        "prompt_tokens": gen_result.prompt_tokens,
+        "completion_tokens": gen_result.completion_tokens,
+        "total_tokens": gen_result.total_tokens,
+        "faithfulness": round(faithfulness, 4),
+        "hallucination_rate": hallucination_rate,
+        "quality_gate_passed": gate_passed,
+        "claims": claims_list,
+        "cached": False,
+        "guardrails": guardrail_summary,
+    }
+
+    if out_guard.allowed:
+        cache.set(sanitized_question, payload.top_k, response_payload)
+
+    return QueryResponse(**response_payload)
 
 
 @app.post("/evaluate", tags=["Evaluation"])
