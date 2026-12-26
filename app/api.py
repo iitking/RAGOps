@@ -21,10 +21,13 @@ except ImportError:
         return default
 
 try:
-    from fastapi import FastAPI, HTTPException, status
+    from fastapi import FastAPI, HTTPException, Request, Response, status
     from fastapi.middleware.cors import CORSMiddleware
 except ImportError:
     # If FastAPI is not installed, mock classes to allow imports
+    Request = Any  # type: ignore[misc, assignment]
+    Response = Any  # type: ignore[misc, assignment]
+
     class FastAPI:  # type: ignore[no-redef]
         def __init__(self, *args: Any, **kwargs: Any) -> None: pass
         def include_router(self, *args: Any, **kwargs: Any) -> None: pass
@@ -42,14 +45,17 @@ except ImportError:
             self.status_code = status_code
             self.detail = detail
 
+from app.caching import get_query_cache
 from app.config import get_settings
 from app.evaluation.metrics import LLMJudge
 from app.evaluation.run_eval import ensure_index_populated, run_evaluation
 from app.feedback.routes import router as feedback_router
 from app.generation.answer import Citation, GenerationResult, LLMGenerator
+from app.guardrails import get_guardrails_engine
 from app.ingestion.chunking import Chunk, RecursiveTextChunker
 from app.ingestion.loaders import DirectoryLoader, Document, load_document
 from app.observability.tracing import TraceEvent, get_trace_collector
+from app.rate_limit import RateLimitResult, get_rate_limiter
 from app.retrieval.retriever import Retriever
 
 
@@ -83,6 +89,8 @@ class QueryResponse(BaseModel):
     hallucination_rate: float = 0.0
     quality_gate_passed: bool = True
     claims: List[Dict[str, Any]] = Field(default_factory=list)
+    cached: bool = False
+    guardrails: Dict[str, Any] = Field(default_factory=dict)
 
 
 class IngestRequest(BaseModel):
@@ -152,25 +160,70 @@ def serve_ui() -> Any:
     return {"status": "not_found", "message": "UI static file missing"}
 
 
+def _extract_client_id(request: Optional[Request]) -> str:
+    """Extract a stable client identifier for rate limiting."""
+    if request is not None:
+        forwarded = getattr(request, "headers", {}).get("x-forwarded-for") if hasattr(request, "headers") else None
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        client = getattr(request, "client", None)
+        if client and getattr(client, "host", None):
+            return str(client.host)
+    return "default"
+
+
+def _enforce_rate_limit(request: Optional[Request], response: Optional[Response] = None) -> RateLimitResult:
+    """Enforce sliding-window rate limit and attach standard headers."""
+    limiter = get_rate_limiter()
+    result = limiter.check(_extract_client_id(request))
+    if response is not None and hasattr(response, "headers"):
+        for k, v in result.to_headers().items():
+            response.headers[k] = v
+    if not result.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded. Retry after {result.retry_after_seconds}s.",
+        )
+    return result
+
+
 @app.get("/health", tags=["System"])
 def health_check() -> Dict[str, Any]:
     """Health and readiness probe."""
     settings = get_settings()
     retriever, _, _ = get_pipeline()
+    cache_stats = get_query_cache().get_stats()
+    rate_stats = get_rate_limiter().get_stats()
+    guard_stats = get_guardrails_engine().get_stats()
     return {
         "status": "healthy",
         "vector_store_type": settings.vector_store_type,
         "indexed_chunks": retriever.vector_store.count(),
         "embedding_provider": settings.embedding_provider,
         "llm_provider": settings.llm_provider,
+        "guardrails_enabled": bool(guard_stats["enabled"]),
+        "cache_enabled": cache_stats["enabled"],
+        "cache_size": cache_stats["size"],
+        "rate_limiting_enabled": rate_stats["enabled"],
     }
 
 
 @app.get("/metrics", tags=["Observability"])
 def operational_metrics() -> Dict[str, Any]:
-    """Expose operational latency, token, and feedback metrics."""
+    """Expose operational latency, token, feedback, cache, rate-limit, and guardrail metrics."""
     collector = get_trace_collector()
-    return collector.get_metrics_summary()
+    summary = collector.get_metrics_summary()
+    summary["cache"] = get_query_cache().get_stats()
+    summary["rate_limiter"] = get_rate_limiter().get_stats()
+    summary["guardrails"] = get_guardrails_engine().get_stats()
+    return summary
+
+
+@app.post("/cache/clear", tags=["System"])
+def clear_cache() -> Dict[str, Any]:
+    """Flush all cached query responses."""
+    cleared = get_query_cache().clear()
+    return {"status": "cleared", "entries_removed": cleared}
 
 
 @app.post("/ingest", tags=["Ingestion"])
