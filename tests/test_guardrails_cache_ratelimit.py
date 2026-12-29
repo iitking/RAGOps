@@ -69,6 +69,79 @@ class TestGuardrails(unittest.TestCase):
         self.assertIn("[REDACTED_EMAIL]", out_res.sanitized_text)
 
 
+class TestQueryCache(unittest.TestCase):
+    """Tests for thread-safe LRU + TTL query cache."""
+
+    def test_hit_miss_and_normalization(self) -> None:
+        cache = QueryCache(enabled=True, max_size=10, ttl_seconds=60)
+        self.assertIsNone(cache.get("What is FastAPI?", top_k=5))
+
+        cache.set("What is FastAPI?", 5, {"answer": "A Python web framework."})
+        hit = cache.get("  what   is fastapi? ", top_k=5)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["answer"], "A Python web framework.")
+
+        # Different top_k must miss
+        self.assertIsNone(cache.get("What is FastAPI?", top_k=3))
+
+        stats = cache.get_stats()
+        self.assertEqual(stats["hits"], 1)
+        self.assertEqual(stats["misses"], 2)
+
+    def test_lru_eviction(self) -> None:
+        cache = QueryCache(enabled=True, max_size=2, ttl_seconds=60)
+        cache.set("q1", 5, {"answer": "a1"})
+        cache.set("q2", 5, {"answer": "a2"})
+        # Touch q1 so q2 becomes least-recently-used
+        self.assertIsNotNone(cache.get("q1", 5))
+        cache.set("q3", 5, {"answer": "a3"})
+
+        self.assertIsNone(cache.get("q2", 5))
+        self.assertIsNotNone(cache.get("q1", 5))
+        self.assertIsNotNone(cache.get("q3", 5))
+        self.assertEqual(cache.get_stats()["evictions"], 1)
+
+    def test_ttl_expiration(self) -> None:
+        fake_time = [100.0]
+        with patch("app.caching.time.monotonic", side_effect=lambda: fake_time[0]):
+            cache = QueryCache(enabled=True, max_size=10, ttl_seconds=10)
+            cache.set("q1", 5, {"answer": "a1"})
+            self.assertIsNotNone(cache.get("q1", 5))
+
+            fake_time[0] = 111.0
+            self.assertIsNone(cache.get("q1", 5))
+
+
+class TestRateLimiter(unittest.TestCase):
+    """Tests for sliding-window rate limiter."""
+
+    def test_rate_limit_enforcement_and_isolation(self) -> None:
+        fake_time = [1000.0]
+        with patch("app.rate_limit.time.monotonic", side_effect=lambda: fake_time[0]):
+            limiter = RateLimiter(enabled=True, max_requests=2, window_seconds=10)
+
+            r1 = limiter.check("client-a")
+            r2 = limiter.check("client-a")
+            r3 = limiter.check("client-a")
+
+            self.assertTrue(r1.allowed)
+            self.assertEqual(r1.remaining, 1)
+            self.assertTrue(r2.allowed)
+            self.assertEqual(r2.remaining, 0)
+            self.assertFalse(r3.allowed)
+            self.assertGreater(r3.retry_after_seconds, 0.0)
+            self.assertIn("Retry-After", r3.to_headers())
+
+            # Different client is unaffected
+            other = limiter.check("client-b")
+            self.assertTrue(other.allowed)
+
+            # Advance past window -> allowed again
+            fake_time[0] = 1011.0
+            r4 = limiter.check("client-a")
+            self.assertTrue(r4.allowed)
+
+
 
 if __name__ == "__main__":
     unittest.main()
