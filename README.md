@@ -223,7 +223,7 @@ The CI pipeline (`.github/workflows/rag-evaluation.yml`) is split into two autom
 
 1. **Stage 1: Unit Tests & CI Smoke Evaluation**
    - Runs on every pull request and commit without requiring external API keys.
-   - Executes 15 unit/integration tests with 100% pass rate.
+   - Executes 25 unit/integration tests with 100% pass rate.
    - Builds vector index and evaluates the 12-case smoke set (`data/eval/test_smoke.jsonl`).
 2. **Stage 2: Production Benchmark & Live Gate Enforcement**
    - Runs against the full 50-case benchmark dataset.
@@ -237,12 +237,13 @@ The CI pipeline (`.github/workflows/rag-evaluation.yml`) is split into two autom
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/` / `/ui` | Interactive animated visual dashboard & RAG pipeline visualizer |
-| `GET` | `/health` | Readiness probe reporting vector count and provider configurations |
-| `POST` | `/ingest` | Ingest raw documents or inline payloads into the vector store |
-| `POST` | `/query` | Retrieve evidence chunks and generate answer with source citations |
+| `GET` | `/health` | Readiness probe reporting vector count, provider configs, and guardrail/cache/rate-limit status |
+| `POST` | `/ingest` | Ingest raw documents or inline payloads into the vector store and invalidate stale query cache |
+| `POST` | `/query` | Rate-limited, guardrail-checked RAG query with LRU+TTL caching, citations, and real-time LLM judge scores |
 | `POST` | `/feedback` | Record thumbs-up / thumbs-down ratings linked to a `trace_id` |
-| `GET` | `/metrics` | Operational analytics: p50/p95 latencies, token consumption, and feedback ratio |
+| `GET` | `/metrics` | Operational analytics: p50/p95 latencies, tokens, feedback ratio, cache hit rate, rate limits, and guardrail stats |
 | `POST` | `/evaluate` | Trigger an evaluation benchmark run via API |
+| `POST` | `/cache/clear` | Flush all cached query responses |
 
 ---
 
@@ -256,6 +257,23 @@ Every request processed by `/query` produces a unique `trace_id` storing:
 - Linked user feedback ratings
 
 Traces are logged to `reports/traces.jsonl` and can sync directly to **Langfuse** by specifying `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` in `.env`.
+
+---
+
+## 11. Runtime Protections: Guardrails, Caching & Rate Limiting
+
+RAGOps includes production-grade runtime protections configured via `.env`:
+
+- **Input & Output Guardrails (`app/guardrails.py`)**:
+  - **Prompt Injection & Jailbreak Defense**: Blocks adversarial instructions (e.g., system prompt extraction, role-override attempts) with `HTTP 400`.
+  - **Bidirectional PII & Secret Redaction**: Automatically masks emails, SSNs, phone numbers, credit cards, and API keys (`[REDACTED_*]`) in both user queries and generated answers.
+  - **Input Bounds**: Enforces non-empty queries and `MAX_QUERY_LENGTH`.
+- **LRU + TTL Response Cache (`app/caching.py`)**:
+  - Thread-safe `QueryCache` keyed by normalized `(question, top_k)` SHA-256 hash.
+  - Returns `X-Cache: HIT` / `MISS` headers, tracks hit-rate and evictions in `/metrics`, and automatically invalidates on `POST /ingest`.
+- **Sliding-Window Rate Limiting (`app/rate_limit.py`)**:
+  - Per-client throttling across `/query` and `/ingest` (`RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECONDS`).
+  - Emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `Retry-After` headers, returning `HTTP 429` when exceeded.
 
 ---
 
