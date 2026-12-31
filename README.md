@@ -1,6 +1,16 @@
 # RAGOps: Automated RAG Evaluation & Continuous CI/CD
 
-An enterprise-grade Retrieval-Augmented Generation (RAG) platform that prevents silent regressions in production. It automatically evaluates retrieval quality, evidence precision, answer faithfulness, and hallucination rates in continuous integration, blocking risky changes to prompts, embeddings, chunking strategies, or model configurations before merge.
+<p align="left">
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/FastAPI-0.110%2B-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/CI%2FCD-Quality%20Gates-2088FF?style=for-the-badge&logo=githubactions&logoColor=white" alt="CI/CD Quality Gates" />
+  <img src="https://img.shields.io/badge/Tests-25%20Passing-22C55E?style=for-the-badge" alt="25 Tests Passing" />
+  <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge" alt="MIT License" />
+</p>
+
+An enterprise-grade **Retrieval-Augmented Generation (RAG)** platform that prevents silent regressions in production. It automatically evaluates retrieval quality, evidence precision, answer faithfulness, and hallucination rates in continuous integration—blocking risky changes to prompts, embeddings, chunking strategies, or model configurations before merge—while protecting live traffic with **input/output guardrails**, **LRU+TTL caching**, and **sliding-window rate limiting**.
+
+**Quick Navigation:** [Architecture](#1-architectural-overview) · [Experiments](#2-benchmark-experiments--quality-gates) · [Eval Report](#3-production-evaluation-report-reportseval_realjson) · [CI Failure Demo](#4-demonstrating-ci-failure-on-regressions-reportseval_regressedjson) · [Quickstart](#7-quickstart--installation) · [API Reference](#9-api-reference) · [Runtime Protections](#11-runtime-protections-guardrails-caching--rate-limiting) · [Project Structure](#12-project-structure)
 
 ---
 
@@ -274,6 +284,68 @@ RAGOps includes production-grade runtime protections configured via `.env`:
 - **Sliding-Window Rate Limiting (`app/rate_limit.py`)**:
   - Per-client throttling across `/query` and `/ingest` (`RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECONDS`).
   - Emits `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `Retry-After` headers, returning `HTTP 429` when exceeded.
+
+---
+
+## 12. Project Structure
+
+```text
+RAGOps/
+├── .github/
+│   └── workflows/
+│       └── rag-evaluation.yml        # 2-stage CI pipeline (unit/smoke + live benchmark gates)
+├── app/
+│   ├── evaluation/
+│   │   ├── generate_dataset.py       # Synthetic QA benchmark dataset generator
+│   │   ├── metrics.py                # LLM-as-a-Judge (claim extraction & verification) + ranking metrics
+│   │   ├── quality_gates.py          # Threshold enforcement & CI exit-code gatekeeper
+│   │   └── run_eval.py               # Benchmark evaluation runner & latency profiler
+│   ├── feedback/
+│   │   └── routes.py                 # POST /feedback & summary endpoints
+│   ├── generation/
+│   │   ├── answer.py                 # Multi-provider LLM generator (OpenAI, Gemini, Anthropic, Mock)
+│   │   └── prompts.py                # Versioned grounded system prompts & citation templates
+│   ├── ingestion/
+│   │   ├── chunking.py               # Recursive section-aware text chunker
+│   │   ├── cleaning.py               # Normalization & chunk deduplication
+│   │   └── loaders.py                # Directory & file loaders (.md, .txt, etc.)
+│   ├── observability/
+│   │   └── tracing.py                # JSONL trace collector & Langfuse integration
+│   ├── retrieval/
+│   │   ├── embeddings.py             # Sentence-Transformers, OpenAI & deterministic hash embeddings
+│   │   ├── retriever.py              # Top-K cosine similarity retriever
+│   │   └── vector_store.py           # In-memory & Qdrant vector store backends
+│   ├── static/
+│   │   └── index.html                # Interactive Light/Dark RAGOps dashboard UI
+│   ├── api.py                        # FastAPI server exposing UI, query, ingest, metrics & cache routes
+│   ├── caching.py                    # Thread-safe LRU + TTL query response cache
+│   ├── config.py                     # Pydantic environment configuration & defaults
+│   ├── guardrails.py                 # Prompt injection defense & bidirectional PII/secret redaction
+│   └── rate_limit.py                 # Per-client sliding-window rate limiter
+├── data/
+│   ├── eval/
+│   │   ├── test.jsonl                # 50-case benchmark dataset (40 generated + 10 handcrafted)
+│   │   └── test_smoke.jsonl          # 12-case fast CI smoke subset
+│   └── raw/                          # 17 technical Markdown docs & policy files
+├── reports/
+│   ├── eval.json                     # Latest evaluation output
+│   ├── eval_real.json                # Production passing benchmark report (50 cases)
+│   └── eval_regressed.json           # Regressed failing report (CI block demonstration)
+├── scripts/
+│   └── build_index.py                # CLI script to chunk & index raw documents
+├── tests/
+│   ├── test_api.py                   # API, feedback, and quality-gate tests
+│   ├── test_guardrails_cache_ratelimit.py  # Guardrails, LRU+TTL cache, and rate-limiter tests
+│   ├── test_ingestion.py             # Loader, cleaner, and chunker tests
+│   └── test_retrieval.py             # Embeddings, vector store, and metric tests
+├── .env.example                      # Environment variable template
+├── compose.yaml                      # Docker Compose setup (API + Qdrant)
+├── Dockerfile                        # Container image definition
+├── Makefile                          # Common dev, test, and eval targets
+├── pyproject.toml                    # Package metadata & CLI entry points
+├── requirements.txt                  # Production dependencies
+└── requirements-dev.txt              # Development & test dependencies
+```
 
 ---
 

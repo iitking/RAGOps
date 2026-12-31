@@ -226,7 +226,6 @@ def clear_cache() -> Dict[str, Any]:
     return {"status": "cleared", "entries_removed": cleared}
 
 
-@app.post("/ingest", tags=["Ingestion"])
 def ingest_documents(
     payload: IngestRequest,
     request: Optional[Request] = None,
@@ -270,7 +269,16 @@ def ingest_documents(
     }
 
 
-@app.post("/query", response_model=QueryResponse, tags=["Retrieval & Generation"])
+@app.post("/ingest", tags=["Ingestion"])
+def ingest_documents_endpoint(
+    payload: IngestRequest,
+    request: Request,
+    response: Response,
+) -> Dict[str, Any]:
+    """HTTP endpoint for document ingestion."""
+    return ingest_documents(payload, request=request, response=response)
+
+
 def query_rag(
     payload: QueryRequest,
     request: Optional[Request] = None,
@@ -398,6 +406,16 @@ def query_rag(
         cache.set(sanitized_question, payload.top_k, response_payload)
 
     return QueryResponse(**response_payload)
+
+
+@app.post("/query", response_model=QueryResponse, tags=["Retrieval & Generation"])
+def query_rag_endpoint(
+    payload: QueryRequest,
+    request: Request,
+    response: Response,
+) -> QueryResponse:
+    """HTTP endpoint for RAG query execution."""
+    return query_rag(payload, request=request, response=response)
 
 
 @app.post("/evaluate", tags=["Evaluation"])

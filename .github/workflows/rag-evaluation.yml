@@ -32,10 +32,15 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Run Unit and Integration Tests
+        env:
+          LLM_PROVIDER: mock
+          EMBEDDING_PROVIDER: hash
         run: |
           pytest tests/ -v --tb=short
 
       - name: Build Vector Index (Offline Documents)
+        env:
+          EMBEDDING_PROVIDER: hash
         run: |
           python -m scripts.build_index --input data/raw
 
